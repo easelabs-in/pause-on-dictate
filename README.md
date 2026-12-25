@@ -24,6 +24,9 @@ Install pod by following https://github.com/easelabs-in/pause-on-dictate/blob/ma
 
 Press your dictation shortcut (`Ctrl+Shift+X`). Music stops. Press again, it resumes.
 
+Apps that can't pause, like Discord, are muted instead.
+On a call? Set `MUTE_MIC=all` so the call can't hear you dictate.
+
 ## Browser extension (optional)
 
 For Google Meet, and for resuming more than one tab.
@@ -52,6 +55,8 @@ Then run `systemctl --user restart pause-on-dictate`.
 | `TOGGLE_KEY` | `ctrl+shift+x` | Dictation shortcut |
 | `CANCEL_KEY` | `esc` | Cancel key, or `none` |
 | `FADE_MS` | `400` | Fade time, `0` for none |
+| `MUTE_APPS` | `all` | Apps to mute: `all` (not browsers), `none`, or names like `"discord zoom"` |
+| `MUTE_MIC` | `none` | Apps that lose your mic while you dictate: `none`, `all`, or names |
 | `DETECT` | `keys` | `keys`, `mic`, `hex` or `none` |
 
 [Hex](https://anoma.ly/hex) shortcuts are picked up automatically.

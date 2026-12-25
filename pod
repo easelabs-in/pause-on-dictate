@@ -2,6 +2,9 @@
 #
 # pause-on-dictate: pause your media while you talk, resume when you stop.
 #
+# Apps that cannot be paused, like Discord, are muted instead (MUTE_APPS), and
+# other apps can lose your microphone while you dictate (MUTE_MIC).
+#
 # Media stays paused while any "reason" is on:
 #   dictation  your dictation shortcut (keys), Hex's log (hex) or the mic (mic)
 #   meet       your Google Meet microphone is on (browser extension)
@@ -47,6 +50,16 @@ VERIFY_DELAY=0.6     # seconds after a key press before asking the tool once
 DICTATION_MATCH='nerd-dictation|parec|dictat|dsnote|speech|whisper|voxtype|vosk'
 SETTLE=0.3
 
+# Apps that cannot be paused (Discord, Zoom, games) are muted instead.
+# "all" (browsers are left to the pausing above), "none", or a list of names:
+# "discord zoom".
+MUTE_APPS=all
+
+# While dictating, also silence your microphone in other apps, so a call does
+# not hear you. "none", "all" (browsers too), or a list of names. Your
+# dictation tool is never muted: Hex and DICTATION_MATCH are recognised.
+MUTE_MIC=none
+
 FADE_MS=400          # fade length in milliseconds; 0 = no fade
 FADE_STEPS=16
 
@@ -62,6 +75,7 @@ SHAREDIR="${SHAREDIR:-$HOME/.local/share/pause-on-dictate}"   # set by make inst
 RUNDIR="${XDG_RUNTIME_DIR:-/tmp/pause-on-dictate-$(id -u)}"
 FIFO="$RUNDIR/pause-on-dictate.fifo"
 EXT_STATUS="$RUNDIR/pause-on-dictate.extension-status"
+MUTED_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/pause-on-dictate/muted"
 HOST_NAME="com.github.soham901.pause_on_dictate"
 EXT_ID="ciembbddflapbnfhhmelkbgdboilihkp"
 export LC_ALL=C      # pactl output is localized; we parse the English form
@@ -89,6 +103,62 @@ mic_dictating() {
         BEGIN { re = tolower(re); found = 0 }
         $1 == "no" && tolower($2 " " $3) ~ re { found = 1 }
         END { exit !found }'
+}
+
+# One line per app stream; KIND is sink-input (sound) or source-output (mic).
+# Fields: id, muted, corked, sink/source id, restore key, "name binary flatpak-id".
+# The restore key is what the audio server remembers an app's mute state by.
+app_streams() {
+    pactl list "$1s" 2>/dev/null | awk '
+        function val(s) { sub(/^[^"]*"/, "", s); sub(/"[[:space:]]*$/, "", s); return s }
+        function emit() {
+            if (id != "" && app bin != "")
+                printf "%s\t%s\t%s\t%s\t%s\t%s\t%s %s %s\n", id, mute, corked, dev,
+                    (key ? key : "app:" app), (bin ? bin : app), app, bin, flat
+        }
+        /^(Sink Input|Source Output) #/      { emit(); id = substr($3, 2); mute = corked = "no"; dev = "-"
+                                               app = bin = key = flat = "" }
+        /^[[:space:]]*Mute:/                 { mute = $2 }
+        /^[[:space:]]*Corked:/               { corked = $2 }
+        /^[[:space:]]*(Sink|Source):/        { dev = $2 }
+        /application\.name = /               { app = val($0) }
+        /application\.process\.binary = /    { bin = val($0) }
+        /portal\.app_id = /                  { flat = val($0) }
+        /module-stream-restore\.id = /       { key = val($0) }
+        END                                  { emit() }'
+}
+
+BROWSER_BINS='^(chrome|google-chrome.*|chromium.*|brave.*|msedge.*|microsoft-edge.*|vivaldi.*|helium.*|opera.*|firefox.*|librewolf.*|zen.*|floorp.*|waterfox.*|epiphany.*|webkit.*)$'
+
+# Should pod mute this stream? KIND DEVICE BINARY LABEL
+may_mute() {
+    local list=$MUTE_APPS label=${4,,} bin=${3,,} name
+    [[ "$1" == source-output ]] && list=$MUTE_MIC
+    list=${list,,}
+    [[ -n "$list" && "$list" != none ]] || return 1
+    # Never the dictation tool, screen readers or audio plumbing.
+    [[ "$label" =~ (^|[^a-z])hex([^a-z]|$)|easyeffects|speech-dispatcher|(^| )(sd_|orca) ]] && return 1
+    [[ -n "$DICTATION_MATCH" && "$label" =~ ${DICTATION_MATCH,,} ]] && return 1
+    # Recording the speakers is not using the microphone.
+    [[ "$1" == source-output && " $monitors " == *" $2 "* ]] && return 1
+    if [[ "$list" == all ]]; then
+        [[ "$1" == source-output || ! "$bin" =~ $BROWSER_BINS ]]
+        return
+    fi
+    for name in ${list//,/ }; do [[ "$label" == *"$name"* ]] && return 0; done
+    return 1
+}
+
+list_monitors() {    # ids of sources that record a speaker, not a microphone
+    pactl list short sources 2>/dev/null | awk '$2 ~ /\.monitor$/ { printf "%s ", $1 }'
+}
+
+mutable_apps() {     # KIND: names of apps pod would mute right now
+    local id mute corked dev key bin label monitors
+    monitors=$(list_monitors)
+    while IFS=$'\t' read -r id mute corked dev key bin label; do
+        [[ "$mute" == no && "$corked" == no ]] && may_mute "$1" "$dev" "$bin" "$label" && printf '%s\n' "$bin"
+    done < <(app_streams "$1") | sort -u
 }
 
 get_volume() {
@@ -139,6 +209,88 @@ paused_by_us=()      # players we paused; only these are resumed
 browser_paused=0     # media elements browser extensions paused for us
 fading_to=""         # volume to restore if killed mid-fade
 
+# The audio server remembers a mute even after the app closes, so every app we
+# mute is also written to MUTED_FILE until we have unmuted it, however late.
+declare -A muted_apps=()   # "KIND<TAB>key" -> 1 for apps we muted
+declare -A user_muted=()   # "KIND id" -> 1 for streams that were muted already
+
+save_muted() {
+    mkdir -p "${MUTED_FILE%/*}"
+    if ((${#muted_apps[@]})); then printf '%s\n' "${!muted_apps[@]}" > "$MUTED_FILE"
+    else rm -f "$MUTED_FILE"; fi
+}
+
+load_muted() {
+    local line
+    [[ -f "$MUTED_FILE" ]] || return 0
+    while IFS= read -r line; do [[ -n "$line" ]] && muted_apps[$line]=1; done < "$MUTED_FILE"
+}
+
+has_muted() {        # KIND
+    local k
+    for k in "${!muted_apps[@]}"; do [[ "$k" == "$1"$'\t'* ]] && return 0; done
+    return 1
+}
+
+mute_apps() {        # KIND [new]: mute what is live now; new = only apps we already muted
+    local id mute corked dev key bin label k monitors names=()
+    monitors=$(list_monitors)
+    while IFS=$'\t' read -r id mute corked dev key bin label; do
+        k="$1"$'\t'"$key"
+        if ! may_mute "$1" "$dev" "$bin" "$label"; then
+            # Shares its remembered mute with an app we muted: keep it audible.
+            [[ "${2:-}" == new && "$mute" == yes && -n "${muted_apps[$k]:-}" &&
+                -z "${user_muted[$1 $id]:-}" ]] && pactl "set-$1-mute" "$id" 0 2>/dev/null
+            continue
+        fi
+        if [[ "${2:-}" == new ]]; then [[ -n "${muted_apps[$k]:-}" ]] || continue
+        else
+            if [[ "$mute" == yes ]]; then
+                [[ -n "${muted_apps[$k]:-}" ]] || user_muted["$1 $id"]=1
+                continue
+            fi
+            [[ "$corked" == no ]] || continue
+        fi
+        [[ "$mute" == no ]] || continue
+        [[ -n "${muted_apps[$k]:-}" ]] || { muted_apps[$k]=1; save_muted; }
+        pactl "set-$1-mute" "$id" 1 2>/dev/null && names+=("$bin")
+    done < <(app_streams "$1")
+    ((${#names[@]})) && echo "muted $([[ $1 == source-output ]] && echo 'mic in ')${names[*]}"
+    return 0
+}
+
+unmute_apps() {      # KIND: undo mute_apps; apps that are closed stay on the list
+    local id mute corked dev key bin label k names=() done_keys=()
+    has_muted "$1" || return 0
+    while IFS=$'\t' read -r id mute corked dev key bin label; do
+        k="$1"$'\t'"$key"
+        [[ -n "${muted_apps[$k]:-}" && -z "${user_muted[$1 $id]:-}" ]] || continue
+        pactl "set-$1-mute" "$id" 0 2>/dev/null && { names+=("$bin"); done_keys+=("$k"); }
+    done < <(app_streams "$1")
+    for k in "${done_keys[@]}"; do unset 'muted_apps[$k]'; done
+    for k in "${!user_muted[@]}"; do [[ "$k" == "$1 "* ]] && unset 'user_muted[$k]'; done
+    save_muted
+    ((${#names[@]})) && echo "unmuted $([[ $1 == source-output ]] && echo 'mic in ')${names[*]}"
+    return 0
+}
+
+new_stream() {       # an app opened a stream: apply or undo a remembered mute
+    ((${#muted_apps[@]})) || return 0
+    sleep 0.3        # let the audio server restore the remembered mute first
+    if ((paused)); then mute_apps sink-input new; else unmute_apps sink-input; fi
+    if ((${reason[dictation]:-0})); then mute_apps source-output new; else unmute_apps source-output; fi
+}
+
+sync_mic() {         # other apps lose the microphone only while you dictate
+    if ((${reason[dictation]:-0})); then mute_apps source-output; else unmute_apps source-output; fi
+}
+
+on_exit() {
+    unmute_apps sink-input
+    unmute_apps source-output
+    [[ -n "$fading_to" ]] && set_volume "$fading_to"
+}
+
 active_reasons() {
     local r out=()
     for r in "${!reason[@]}"; do ((reason[$r])) && out+=("$r"); done
@@ -154,11 +306,12 @@ browser_cmd() {
     "$SHAREDIR/native-host.py" send "$1" 2>/dev/null
 }
 
-pause_media() {
+pause_media() {      # [stop]: stop = pause only, because a mute must be undone
     local volume p pid n tabs=0 handled=" " keep=()
     mapfile -t paused_by_us < <(playing_players)
     ((${#paused_by_us[@]})) ||
-        compgen -G "$RUNDIR/pause-on-dictate-browsers/*.sock" >/dev/null || return 0
+        compgen -G "$RUNDIR/pause-on-dictate-browsers/*.sock" >/dev/null ||
+        [[ "${1:-}" != stop && -n "$(mutable_apps sink-input)" ]] || return 0
     volume=$(get_volume); volume=${volume:-100}
     fading_to=$volume
     fade "$volume" 0
@@ -176,6 +329,7 @@ pause_media() {
     paused_by_us=("${keep[@]}")
     for p in "${paused_by_us[@]}"; do playerctl -p "$p" pause 2>/dev/null; done
     sleep 0.2                       # let player buffers drain
+    [[ "${1:-}" == stop ]] || mute_apps sink-input
     set_volume "$volume"
     fading_to=""
     ((${#paused_by_us[@]})) && echo "paused ${paused_by_us[*]}"
@@ -185,10 +339,11 @@ pause_media() {
 
 resume_media() {
     local volume p
-    ((${#paused_by_us[@]} || browser_paused)) || return 0
+    ((${#paused_by_us[@]} || browser_paused)) || has_muted sink-input || return 0
     volume=$(get_volume); volume=${volume:-100}   # keep changes made meanwhile
     fading_to=$volume
     set_volume 0
+    unmute_apps sink-input
     for p in "${paused_by_us[@]}"; do playerctl -p "$p" play 2>/dev/null; done
     ((browser_paused)) && browser_cmd resume >/dev/null
     sleep 0.15
@@ -204,6 +359,7 @@ set_reason() {       # NAME 0|1: update one reason, then pause or resume
     [[ "${reason[$1]:-0}" == "$2" ]] && return 0
     reason[$1]=$2
     echo "$1 $( (($2)) && echo on || echo off)"
+    [[ "$1" == dictation ]] && sync_mic
     if [[ -n "$(active_reasons)" ]]; then
         ((paused)) || { paused=1; pause_media; }
     else
@@ -215,11 +371,12 @@ set_reason() {       # NAME 0|1: update one reason, then pause or resume
 stop_for() {         # NAME: pause what's playing and never resume it
     reason[$1]=0
     echo "$1 stop"
-    pause_media
+    [[ "$1" == dictation ]] && sync_mic
+    pause_media stop
     paused_by_us=()   # forget everything paused so far, by any reason
     ((browser_paused)) && browser_cmd forget >/dev/null
     browser_paused=0
-    [[ -n "$(active_reasons)" ]] || paused=0
+    [[ -n "$(active_reasons)" ]] || { paused=0; unmute_apps sink-input; }
 }
 
 sync_with_tool() {   # ask the dictation tool once, if we know how
@@ -231,6 +388,7 @@ sync_with_tool() {   # ask the dictation tool once, if we know how
 #   toggle | cancel          dictation key presses (keys)
 #   NAME on | NAME off       a reason changed (hex, mic, signals)
 #   NAME stop                stop media without resuming (signals)
+#   streams                  an app opened a sound or microphone stream
 hex_events() {
     local line re='"state":"([a-z_]+)"'
     while IFS= read -r line; do
@@ -248,6 +406,17 @@ mic_events() {
         while IFS= read -r -t "$SETTLE" _; do :; done
         mic_check
     done < <(pactl subscribe)
+}
+
+stream_events() {
+    local pid=""
+    trap '[[ -n "$pid" ]] && kill "$pid" 2>/dev/null; exit 0' TERM
+    while :; do
+        pactl subscribe 2>/dev/null > >(awk '/.new. on (sink-input|source-output) / { print "streams"; fflush() }') &
+        pid=$!; wait "$pid"
+        sleep 2 & pid=$!; wait "$pid"    # audio server restarted: reconnect
+        echo streams
+    done
 }
 
 start_hotkey_watch() {   # sets watch_pid; logs to stderr, stdout carries events
@@ -281,14 +450,16 @@ key_events() {
 events() {
     # Signals: opened read-write so the FIFO never reports end-of-file.
     cat 0<>"$FIFO" &
-    local signals=$!
+    local signals=$! streams
+    stream_events &
+    streams=$!
     case "$DETECT" in
         keys) key_events ;;
         hex)  hex_events ;;
         mic)  mic_events ;;
-        none) wait ;;
+        none) wait "$signals" ;;
     esac
-    kill "$signals" 2>/dev/null  # detector ended: close the stream so systemd restarts us
+    kill "$signals" "$streams" 2>/dev/null  # detector ended: close the stream so systemd restarts us
 }
 
 cmd_run() {
@@ -301,10 +472,19 @@ cmd_run() {
         command -v "$cmd" >/dev/null || { echo "missing: $cmd" >&2; exit 1; }
     done
 
-    trap '[[ -n "$fading_to" ]] && set_volume "$fading_to"' EXIT
+    trap on_exit EXIT
     trap 'exit 0' INT TERM
     mkdir -p "$RUNDIR"
     [[ -p "$FIFO" ]] || { rm -f "$FIFO"; mkfifo -m 600 "$FIFO"; }
+
+    # Undo mutes left over from a crash or from apps closed while muted.
+    load_muted
+    unmute_apps sink-input
+    unmute_apps source-output
+    if [[ "$DETECT" == mic && -z "$DICTATION_MATCH" && "$MUTE_MIC" != none ]]; then
+        echo "MUTE_MIC is off: set DICTATION_MATCH so your dictation tool can be told apart"
+        MUTE_MIC=none
+    fi
 
     if [[ "$DETECT" == keys ]]; then
         sync_with_tool
@@ -320,6 +500,7 @@ cmd_run() {
         if ((rc > 128)); then verify=0; sync_with_tool; continue; fi
         ((rc == 0)) || break
         case "$ev" in
+            streams) new_stream ;;
             toggle)
                 if ((${reason[dictation]:-0})); then set_reason dictation 0; else set_reason dictation 1; fi
                 verify=1 ;;
@@ -577,6 +758,9 @@ cmd_doctor() {
     local players
     players=$(playerctl -l 2>/dev/null | paste -sd, -)
     [[ -n "$players" ]] && ok "media players found: $players" || info "no media players open right now"
+
+    info "apps muted while paused: $MUTE_APPS (playing now: $(mutable_apps sink-input | paste -sd, - | grep . || echo none))"
+    info "mic muted in other apps while dictating: $MUTE_MIC$([[ "$MUTE_MIC" != none ]] && echo " (using it now: $(mutable_apps source-output | paste -sd, - | grep . || echo none))")"
 
     section "Browser extension"
     local host="$SHAREDIR/native-host.py" reply
