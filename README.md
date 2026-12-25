@@ -25,7 +25,16 @@ Install pod by following https://github.com/easelabs-in/pause-on-dictate/blob/ma
 Press your dictation shortcut (`Ctrl+Shift+X`). Music stops. Press again, it resumes.
 
 Apps that can't pause, like Discord, are muted instead.
-On a call? Set `MUTE_MIC=all` so the call can't hear you dictate.
+On a call? Run `pod set MUTE_MIC all` so the call can't hear you dictate.
+
+## Top-bar icon (optional)
+
+```bash
+pod icon on
+```
+
+Turn pod off, pick apps to mute, or mute your mic while dictating.
+GNOME needs the [AppIndicator extension](https://extensions.gnome.org/extension/615/appindicator-support/).
 
 ## Browser extension (optional)
 
@@ -41,8 +50,8 @@ Click the extension icon to choose:
 
 | Option | What happens |
 |---|---|
-| Pause the music | Unmute pauses. Mute resumes. |
-| Stop the music | Unmute stops. It stays off. |
+| Pause music | Unmute pauses. Mute resumes. |
+| Stop music | Unmute stops. It stays off. |
 | Also when others speak | Same, when anyone in the call talks. |
 
 ## Settings
@@ -55,6 +64,7 @@ Then run `systemctl --user restart pause-on-dictate`.
 | `TOGGLE_KEY` | `ctrl+shift+x` | Dictation shortcut |
 | `CANCEL_KEY` | `esc` | Cancel key, or `none` |
 | `FADE_MS` | `400` | Fade time, `0` for none |
+| `ENABLED` | `yes` | `no` turns pod off |
 | `MUTE_APPS` | `all` | Apps to mute: `all` (not browsers), `none`, or names like `"discord zoom"` |
 | `MUTE_MIC` | `none` | Apps that lose your mic while you dictate: `none`, `all`, or names |
 | `DETECT` | `keys` | `keys`, `mic`, `hex` or `none` |

@@ -68,6 +68,7 @@ main() {
     [[ "$(command -v pod || echo "$bin")" == "$bin" ]] ||
         echo "Warning: another 'pod' comes first: $(command -v pod)"
     echo "Check: pod doctor"
+    echo "Top-bar icon (optional): pod icon on"
     echo "Browser extension (optional): pod setup"
 }
 

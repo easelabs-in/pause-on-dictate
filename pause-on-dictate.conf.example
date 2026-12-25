@@ -9,6 +9,9 @@
 #TOGGLE_KEY="ctrl+shift+x"
 #CANCEL_KEY="esc"
 
+# no = pod does nothing.
+#ENABLED=yes
+
 # Apps that cannot be paused, like Discord, are muted instead.
 # all (default, except browsers), none, or names: "discord zoom".
 #MUTE_APPS=all

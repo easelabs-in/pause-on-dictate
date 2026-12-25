@@ -1,6 +1,7 @@
 PREFIX      ?= $(HOME)/.local
 BINDIR      ?= $(PREFIX)/bin
 SHAREDIR    ?= $(PREFIX)/share/pause-on-dictate
+ICONDIR     ?= $(HOME)/.local/share/icons/hicolor
 UNITDIR     ?= $(HOME)/.config/systemd/user
 CFLAGS      ?= -O2 -Wall -Wextra
 INPUT_CODES ?= /usr/include/linux/input-event-codes.h
@@ -27,6 +28,10 @@ install: hotkey-watch
 	rm -f $(BINDIR)/pause-on-dictate  # the command's old name
 	sed -i 's|$$HOME/.local/share/pause-on-dictate}"|$(SHAREDIR)}"|' $(BINDIR)/pod
 	install -Dm644 pause-on-dictate.service $(UNITDIR)/pause-on-dictate.service
+	install -Dm644 pause-on-dictate-icon.service $(UNITDIR)/pause-on-dictate-icon.service
+	install -Dm755 icon/pod-icon.py $(SHAREDIR)/pod-icon.py
+	install -Dm644 -t $(ICONDIR)/symbolic/apps icon/pod-*-symbolic.svg
+	touch $(ICONDIR)  # makes desktops notice the new icons
 	install -Dm755 chrome-extension/native-host.py $(SHAREDIR)/native-host.py
 	install -Dm644 -t $(SHAREDIR)/chrome-extension \
 	  chrome-extension/manifest.json chrome-extension/meet.js chrome-extension/voices.js chrome-extension/background.js \
@@ -41,7 +46,8 @@ install: hotkey-watch
 	systemctl --user daemon-reload
 	systemctl --user enable pause-on-dictate
 	systemctl --user restart pause-on-dictate
-	@echo "Installed and running. Optional browser extension: pod setup"
+	systemctl --user try-restart pause-on-dictate-icon
+	@echo "Installed and running. Optional: pod icon on (top-bar icon), pod setup (browser extension)"
 
 uninstall:
 	$(BINDIR)/pod uninstall
