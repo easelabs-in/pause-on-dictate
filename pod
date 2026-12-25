@@ -117,14 +117,23 @@ playing_players() {
 }
 
 resolve_key() {      # "auto:FALLBACK" -> Hex's own shortcut, else FALLBACK
-    local spec=$1 setting=$2 value
+    local spec=$1 setting=$2 retries=${3:-0} value attempt=0
     [[ "$spec" == auto:* ]] || { printf '%s' "$spec"; return; }
-    if command -v hex >/dev/null && value=$(hex settings get "$setting" 2>/dev/null) &&
-        [[ -n "$value" ]]; then
-        printf '%s' "$value"
-    else
-        printf '%s' "${spec#auto:}"
+    if command -v hex >/dev/null; then
+        while :; do
+            if value=$(hex settings get "$setting" 2>/dev/null) && [[ -n "$value" ]]; then
+                printf '%s' "$value"
+                return
+            fi
+            # Don't keep waiting if Hex is already up and the setting is simply unset.
+            ((attempt >= retries)) && break
+            hex status --json >/dev/null 2>&1 && break
+            attempt=$((attempt + 1))
+            sleep 1
+        done
+        echo "pod: could not read Hex setting '$setting'; falling back to '${spec#auto:}'" >&2
     fi
+    printf '%s' "${spec#auto:}"
 }
 
 # ================================================================= service ==
@@ -274,8 +283,8 @@ cmd_run() {
     [[ -p "$FIFO" ]] || { rm -f "$FIFO"; mkfifo -m 600 "$FIFO"; }
 
     if [[ "$DETECT" == keys ]]; then
-        TOGGLE=$(resolve_key "$TOGGLE_KEY" dictation_hotkey)
-        CANCEL=$(resolve_key "$CANCEL_KEY" cancel_hotkey)
+        TOGGLE=$(resolve_key "$TOGGLE_KEY" dictation_hotkey 10)
+        CANCEL=$(resolve_key "$CANCEL_KEY" cancel_hotkey 10)
         echo "dictation keys: toggle=$TOGGLE cancel=$CANCEL"
         sync_with_tool
     else
@@ -492,12 +501,30 @@ cmd_doctor() {
     section "Dictation ($DETECT mode)"
     case "$DETECT" in
         keys)
-            info "shortcut: $(resolve_key "$TOGGLE_KEY" dictation_hotkey), cancel: $(resolve_key "$CANCEL_KEY" cancel_hotkey)"
+            local want_toggle want_cancel
+            want_toggle=$(resolve_key "$TOGGLE_KEY" dictation_hotkey)
+            want_cancel=$(resolve_key "$CANCEL_KEY" cancel_hotkey)
+            info "shortcut: $want_toggle, cancel: $want_cancel"
             id -nG | grep -qw input && ok "you are in the input group" ||
                 fail "you are not in the input group" "sudo usermod -aG input \"\$USER\", then log out and back in"
             local hk dev names=()
             hk=$(pgrep -u "$(id -u)" -x hotkey-watch | head -n1)
             if [[ -n "$hk" ]]; then
+                local live_toggle="" live_cancel="" arg prev=""
+                if [[ -r "/proc/$hk/cmdline" ]]; then
+                    while IFS= read -r -d '' arg; do
+                        case "$prev" in
+                            --toggle) live_toggle=$arg ;;
+                            --cancel) live_cancel=$arg ;;
+                        esac
+                        prev=$arg
+                    done < "/proc/$hk/cmdline"
+                    if [[ -n "$live_toggle" && "$live_toggle" != "$want_toggle" ]] ||
+                        [[ -n "$live_cancel" && "$live_cancel" != "$want_cancel" ]]; then
+                        warn "key listener uses toggle=${live_toggle:-?} cancel=${live_cancel:-?}, expected toggle=$want_toggle cancel=$want_cancel" \
+                            "systemctl --user restart pause-on-dictate"
+                    fi
+                fi
                 for dev in $(ls -l "/proc/$hk/fd" 2>/dev/null | grep -o 'event[0-9]*'); do
                     names+=("$(cat "/sys/class/input/$dev/device/name" 2>/dev/null || echo "$dev")")
                 done
