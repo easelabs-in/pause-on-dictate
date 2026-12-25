@@ -4,7 +4,10 @@ chrome.storage.local.get("mode").then(({ mode = "pause" }) => {
 });
 
 for (const input of document.querySelectorAll('input[name="mode"]'))
-  input.addEventListener("change", () => chrome.storage.local.set({ mode: input.value }));
+  input.addEventListener("change", async () => {
+    await chrome.storage.local.set({ mode: input.value });
+    chrome.runtime.sendMessage({ modePicked: true }); // keep pod's icon in step
+  });
 
 const others = document.getElementById("others");
 chrome.storage.local.get("others").then((s) => { others.checked = !!s.others; });

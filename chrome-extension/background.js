@@ -2,7 +2,8 @@
 // someone is talking in any of them: you (mic on) or, if that option is ticked,
 // someone else. Closing a tab counts as both stopping.
 //
-// Two modes, picked from the toolbar button (see popup.html):
+// Two modes, picked from the toolbar button (see popup.html) or pod's top-bar
+// icon; the service keeps both, and every browser profile, the same:
 //   pause  unmute pauses the music, mute resumes it
 //   stop   unmute stops the music and nothing resumes it
 // With "others" ticked, someone else speaking counts the same as unmuting.
@@ -27,6 +28,10 @@ function talking(tabs, others) {
 function send(on, detail, action) {
   const msg = { source: "meet", on, detail };
   if (action) msg.action = action;
+  tellHost(msg);
+}
+
+function tellHost(msg) {
   chrome.runtime.sendNativeMessage(HOST, msg, (reply) => {
     if (chrome.runtime.lastError || !reply?.ok)
       console.warn("pause-on-dictate:", chrome.runtime.lastError?.message || reply?.error);
@@ -77,7 +82,20 @@ function showMode(mode) {
   });
 }
 
+// Tell the service which mode was picked here.
+async function shareMode() {
+  tellHost({ type: "mode", mode: await getMode() });
+}
+
+// The service's mode, or "ask"/null when it has none yet: then a choice made
+// here before it knew about modes is kept.
+async function useMode(mode) {
+  if (mode === "pause" || mode === "stop") await chrome.storage.local.set({ mode });
+  else if ((await getMode()) === "stop") await shareMode();
+}
+
 chrome.runtime.onMessage.addListener((msg, sender) => {
+  if (msg.modePicked) return void shareMode();
   if (!sender.tab) return;
   if (typeof msg.micOn === "boolean")
     setTab(sender.tab.id, { mic: msg.micOn }, String(msg.detail || ""));
@@ -153,6 +171,10 @@ async function runInTabs(tabIds, func, args = []) {
 }
 
 async function handleCommand(cmd) {
+  if (cmd.startsWith("mode ")) {
+    await useMode(cmd.slice(5));
+    return 0;
+  }
   const { pausedTabs = [] } = await chrome.storage.session.get("pausedTabs");
   if (cmd === "pause") {
     const tabs = await chrome.tabs.query({ audible: true });
@@ -171,6 +193,7 @@ function connect() {
   if (port) return;
   port = chrome.runtime.connectNative(HOST);
   port.onMessage.addListener((msg) => {
+    if (msg.connected) queue = queue.then(() => useMode(msg.mode)).catch(console.warn);
     if (typeof msg.id !== "number") return;
     queue = queue.then(async () => {
       let count = 0;
@@ -183,7 +206,7 @@ function connect() {
     port = null;
     setTimeout(connect, 30000);
   });
-  port.postMessage({ type: "connect" });
+  port.postMessage({ type: "connect", modes: true });
 }
 
 // An open connection keeps this service worker running. These listeners

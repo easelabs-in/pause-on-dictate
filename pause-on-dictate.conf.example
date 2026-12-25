@@ -20,6 +20,9 @@
 # none (default), all, or names: "discord chrome".
 #MUTE_MIC=all
 
+# When you unmute in Meet: pause (resumes after) or stop.
+#MEET_MODE=pause
+
 # Fade length in milliseconds (0 = no fade).
 #FADE_MS=400
 
