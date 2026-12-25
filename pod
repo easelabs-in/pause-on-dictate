@@ -117,23 +117,19 @@ playing_players() {
 }
 
 resolve_key() {      # "auto:FALLBACK" -> Hex's own shortcut, else FALLBACK
-    local spec=$1 setting=$2 retries=${3:-0} value attempt=0
+    local spec=$1 setting=$2 value
     [[ "$spec" == auto:* ]] || { printf '%s' "$spec"; return; }
-    if command -v hex >/dev/null; then
-        while :; do
-            if value=$(hex settings get "$setting" 2>/dev/null) && [[ -n "$value" ]]; then
-                printf '%s' "$value"
-                return
-            fi
-            # Don't keep waiting if Hex is already up and the setting is simply unset.
-            ((attempt >= retries)) && break
-            hex status --json >/dev/null 2>&1 && break
-            attempt=$((attempt + 1))
-            sleep 1
-        done
-        echo "pod: could not read Hex setting '$setting'; falling back to '${spec#auto:}'" >&2
+    if command -v hex >/dev/null && value=$(hex settings get "$setting" 2>/dev/null) &&
+        [[ -n "$value" ]]; then
+        printf '%s' "$value"
+    else
+        printf '%s' "${spec#auto:}"
     fi
-    printf '%s' "${spec#auto:}"
+}
+
+hex_pending() {      # an "auto:" key needs Hex, but Hex doesn't answer (yet)
+    [[ "$TOGGLE_KEY $CANCEL_KEY" == *auto:* ]] && command -v hex >/dev/null &&
+        ! hex settings get dictation_hotkey >/dev/null 2>&1
 }
 
 # ================================================================= service ==
@@ -254,12 +250,40 @@ mic_events() {
     done < <(pactl subscribe)
 }
 
+start_hotkey_watch() {   # sets watch_pid; logs to stderr, stdout carries events
+    local toggle cancel
+    toggle=$(resolve_key "$TOGGLE_KEY" dictation_hotkey)
+    cancel=$(resolve_key "$CANCEL_KEY" cancel_hotkey)
+    echo "dictation keys: toggle=$toggle cancel=$cancel" >&2
+    "$HOTKEY_WATCH" --toggle "$toggle" --cancel "$cancel" &
+    watch_pid=$!
+}
+
+key_events() {
+    local watch_pid tries=0
+    # At login we may start before Hex. Use the fallback keys meanwhile, then
+    # switch to Hex's own. Check before resolving, so Hex can't slip in between.
+    if hex_pending; then
+        echo "Hex is not answering yet; using fallback keys until it does" >&2
+        start_hotkey_watch
+        while hex_pending; do
+            # Stop if the listener or the service itself is gone.
+            kill -0 "$watch_pid" 2>/dev/null && kill -0 "$$" 2>/dev/null || return
+            sleep $((tries++ < 30 ? 2 : 15))
+        done
+        kill "$watch_pid" 2>/dev/null
+        wait "$watch_pid" 2>/dev/null
+    fi
+    start_hotkey_watch
+    wait "$watch_pid"
+}
+
 events() {
     # Signals: opened read-write so the FIFO never reports end-of-file.
     cat 0<>"$FIFO" &
     local signals=$!
     case "$DETECT" in
-        keys) "$HOTKEY_WATCH" --toggle "$TOGGLE" --cancel "$CANCEL" ;;
+        keys) key_events ;;
         hex)  hex_events ;;
         mic)  mic_events ;;
         none) wait ;;
@@ -283,9 +307,6 @@ cmd_run() {
     [[ -p "$FIFO" ]] || { rm -f "$FIFO"; mkfifo -m 600 "$FIFO"; }
 
     if [[ "$DETECT" == keys ]]; then
-        TOGGLE=$(resolve_key "$TOGGLE_KEY" dictation_hotkey 10)
-        CANCEL=$(resolve_key "$CANCEL_KEY" cancel_hotkey 10)
-        echo "dictation keys: toggle=$TOGGLE cancel=$CANCEL"
         sync_with_tool
     else
         echo "dictation detection: $DETECT"
@@ -511,7 +532,8 @@ cmd_doctor() {
             hk=$(pgrep -u "$(id -u)" -x hotkey-watch | head -n1)
             if [[ -n "$hk" ]]; then
                 local live_toggle="" live_cancel="" arg prev=""
-                if [[ -r "/proc/$hk/cmdline" ]]; then
+                # With Hex closed we can't know its shortcuts, so don't compare.
+                if [[ -r "/proc/$hk/cmdline" ]] && ! hex_pending; then
                     while IFS= read -r -d '' arg; do
                         case "$prev" in
                             --toggle) live_toggle=$arg ;;
