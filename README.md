@@ -1,4 +1,4 @@
-# pause-on-dictate
+# ![pod — pause-on-dictate for Linux](assets/cover.png)
 
 Pauses your music while you talk. Resumes it after.
 
