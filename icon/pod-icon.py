@@ -5,6 +5,7 @@ Shows what the service reports in its status file, and changes settings by
 running `pod set`. Speaks the StatusNotifierItem and dbusmenu D-Bus protocols
 directly, so it needs only PyGObject (python3-gi).
 """
+import glob
 import os
 import re
 import subprocess
@@ -13,9 +14,10 @@ import sys
 from gi.repository import Gio, GLib
 
 POD = sys.argv[1] if len(sys.argv) > 1 else "pod"
-STATUS = os.path.join(
-    os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/pause-on-dictate-{os.getuid()}",
-    "pause-on-dictate.status")
+RUNDIR = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/pause-on-dictate-{os.getuid()}"
+STATUS = os.path.join(RUNDIR, "pause-on-dictate.status")
+# One per browser profile whose extension lets us choose pause or stop.
+BROWSERS = os.path.join(glob.escape(RUNDIR), "pause-on-dictate-browsers", "*.mode.sock")
 WATCHER = "org.kde.StatusNotifierWatcher"
 ITEM_PATH, MENU_PATH = "/StatusNotifierItem", "/MenuBar"
 
@@ -61,6 +63,7 @@ XML = """<node>
 
 WHY = {"dictation": "dictating", "meet": "in a meeting"}
 LABEL, SEP1, ON, ALL, MIC, START, NO_APPS, FIRST_APP = 1, 2, 3, 4, 5, 6, 7, 100
+SEP2, MEET, MEET_PAUSE, MEET_STOP = 8, 9, 10, 11
 
 
 def read_status():
@@ -139,15 +142,15 @@ class Icon:
         state = self.status.get("state")
         if state == "paused":
             why = [WHY.get(w, w) for w in self.status.get("why", "").split()]
-            return "Paused: " + ", ".join(why)
-        return {"ready": "Ready", "off": "Off"}.get(state, "Not running")
+            return "Pod · Paused: " + ", ".join(why)
+        return "Pod · " + {"ready": "Ready", "off": "Off"}.get(state, "Not running")
 
     # -- menu -------------------------------------------------------------
     def items(self):
         """The menu, as (id, properties) pairs."""
-        def check(ident, label, ticked, enabled):
+        def check(ident, label, ticked, enabled, kind="checkmark"):
             return ident, {"label": label, "enabled": enabled,
-                           "toggle-type": "checkmark", "toggle-state": int(ticked)}
+                           "toggle-type": kind, "toggle-state": int(ticked)}
         menu = [(LABEL, {"label": self.headline(), "enabled": False}),
                 (SEP1, {"type": "separator"})]
         if not self.status:
@@ -168,6 +171,12 @@ class Icon:
             menu.append((NO_APPS, {"label": "\u2003No apps playing", "enabled": False}))
         menu.append(check(MIC, "Mute mic while dictating",
                           self.status.get("MUTE_MIC", "none").lower() not in ("", "none"), on))
+        if glob.glob(BROWSERS):
+            stop = self.status.get("MEET_MODE") == "stop"
+            menu += [(SEP2, {"type": "separator"}),
+                     (MEET, {"label": "When I unmute in Meet", "enabled": False}),
+                     check(MEET_PAUSE, "Pause music", not stop, on, "radio"),
+                     check(MEET_STOP, "Stop music", stop, on, "radio")]
         return menu
 
     def click(self, ident):
@@ -181,6 +190,8 @@ class Icon:
             was_all = self.status.get("MUTE_APPS", "").lower() == "all"
             self.set("MUTE_APPS", " ".join(a.lower() for a in self.apps) or "none"
                      if was_all else "all")
+        elif ident in (MEET_PAUSE, MEET_STOP):
+            self.set("MEET_MODE", "stop" if ident == MEET_STOP else "pause")
         elif ident == MIC:
             mic = self.status.get("MUTE_MIC", "none")
             if mic.lower() in ("", "none"):
@@ -228,7 +239,7 @@ class Icon:
                 "Status": GLib.Variant("s", "Active"),
                 "IconName": GLib.Variant("s", self.icon()),
                 "IconThemePath": GLib.Variant("s", ""),
-                "IconAccessibleDesc": GLib.Variant("s", "pod: " + self.headline()),
+                "IconAccessibleDesc": GLib.Variant("s", self.headline()),
                 "Menu": GLib.Variant("o", MENU_PATH),
                 "ItemIsMenu": GLib.Variant("b", True)}[name]
 

@@ -34,6 +34,7 @@ pod icon on
 ```
 
 Turn pod off, pick apps to mute, or mute your mic while dictating.
+With the browser extension, also choose if Meet pauses or stops music.
 GNOME needs the [AppIndicator extension](https://extensions.gnome.org/extension/615/appindicator-support/).
 
 ## Browser extension (optional)
@@ -46,7 +47,7 @@ pod setup
 
 Works with Chrome, Chromium, Brave, Edge, Vivaldi and Helium.
 
-Click the extension icon to choose:
+Click the extension icon to choose. Pause and stop are in the top-bar icon too:
 
 | Option | What happens |
 |---|---|
@@ -67,6 +68,7 @@ Then run `systemctl --user restart pause-on-dictate`.
 | `ENABLED` | `yes` | `no` turns pod off |
 | `MUTE_APPS` | `all` | Apps to mute: `all` (not browsers), `none`, or names like `"discord zoom"` |
 | `MUTE_MIC` | `none` | Apps that lose your mic while you dictate: `none`, `all`, or names |
+| `MEET_MODE` | `pause` | Unmuting in Meet: `pause` or `stop` music |
 | `DETECT` | `keys` | `keys`, `mic`, `hex` or `none` |
 
 [Hex](https://anoma.ly/hex) shortcuts are picked up automatically.

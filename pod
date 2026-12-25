@@ -28,7 +28,8 @@ Commands:
   doctor                  check every part and say what to fix
   signal NAME on|off|stop pause or resume for your own reason (e.g. "call");
                           stop pauses without ever resuming
-  set NAME VALUE          change ENABLED, MUTE_APPS or MUTE_MIC right away
+  set NAME VALUE          change ENABLED, MUTE_APPS, MUTE_MIC or MEET_MODE
+                          right away
   icon on|off             show or hide the top-bar icon
   list-apps               show apps that have sound open right now
   list-mic                show apps recording from the microphone right now
@@ -65,6 +66,10 @@ MUTE_APPS=all
 # not hear you. "none", "all" (browsers too), or a list of names. Your
 # dictation tool is never muted: Hex and DICTATION_MATCH are recognised.
 MUTE_MIC=none
+
+# When you unmute in Google Meet: "pause" music and resume it after, or "stop"
+# it for good. Shared with the browser extension's popup; empty = follow that.
+MEET_MODE=""
 
 FADE_MS=400          # fade length in milliseconds; 0 = no fade
 FADE_STEPS=16
@@ -398,8 +403,12 @@ write_status() {     # what the top-bar icon shows
     why=$(active_reasons)
     if [[ "$ENABLED" == no ]]; then state=off; elif [[ -n "$why" ]]; then state=paused; fi
     printf '%s\n' "state=$state" "why=$why" "ENABLED=$ENABLED" \
-        "MUTE_APPS=$MUTE_APPS" "MUTE_MIC=$MUTE_MIC" > "$STATUS_FILE.new" &&
+        "MUTE_APPS=$MUTE_APPS" "MUTE_MIC=$MUTE_MIC" "MEET_MODE=$MEET_MODE" > "$STATUS_FILE.new" &&
         mv -f "$STATUS_FILE.new" "$STATUS_FILE"
+}
+
+share_meet_mode() {  # give browser extensions our Meet mode, or ask for theirs
+    browser_cmd "mode ${MEET_MODE:-ask}" >/dev/null &
 }
 
 check_mic_setting() {
@@ -410,16 +419,17 @@ check_mic_setting() {
 }
 
 reload_settings() {  # after `pod set`: use the new values without a restart
-    local new old_apps=$MUTE_APPS old_mic=$MUTE_MIC
+    local new old_apps=$MUTE_APPS old_mic=$MUTE_MIC old_meet=$MEET_MODE
     mapfile -t new < <(
-        ENABLED=yes MUTE_APPS=all MUTE_MIC=none
+        ENABLED=yes MUTE_APPS=all MUTE_MIC=none MEET_MODE=""
         # shellcheck source=/dev/null
         [[ -f "$CONFIG" ]] && source "$CONFIG" >/dev/null
-        printf '%s\n' "$ENABLED" "$MUTE_APPS" "$MUTE_MIC")
-    ((${#new[@]} == 3)) || return 0
-    ENABLED=${new[0]} MUTE_APPS=${new[1]} MUTE_MIC=${new[2]}
+        printf '%s\n' "$ENABLED" "$MUTE_APPS" "$MUTE_MIC" "$MEET_MODE")
+    ((${#new[@]} == 4)) || return 0
+    ENABLED=${new[0]} MUTE_APPS=${new[1]} MUTE_MIC=${new[2]} MEET_MODE=${new[3]}
     check_mic_setting
-    echo "settings: ENABLED=$ENABLED MUTE_APPS=$MUTE_APPS MUTE_MIC=$MUTE_MIC"
+    echo "settings: ENABLED=$ENABLED MUTE_APPS=$MUTE_APPS MUTE_MIC=$MUTE_MIC MEET_MODE=${MEET_MODE:-pause}"
+    [[ "$old_meet" == "$MEET_MODE" ]] || share_meet_mode
     # Already paused: undo mutes the new list drops, then add the ones it wants.
     if ((paused)) && [[ "$old_apps" != "$MUTE_APPS" ]]; then
         unmute_apps sink-input
@@ -547,6 +557,7 @@ cmd_run() {
     unmute_apps source-output
     check_mic_setting
     write_status
+    share_meet_mode
 
     if [[ "$DETECT" == keys ]]; then
         sync_with_tool
@@ -564,6 +575,8 @@ cmd_run() {
         case "$ev" in
             streams) new_stream ;;
             reload) reload_settings ;;
+            "set MEET_MODE pause"|"set MEET_MODE stop")    # from the extension
+                write_setting MEET_MODE "${ev##* }" && reload_settings ;;
             toggle)
                 if ((${reason[dictation]:-0})); then set_reason dictation 0; else set_reason dictation 1; fi
                 verify=1 ;;
@@ -583,20 +596,32 @@ cmd_signal() {
     send_signal "$1 $2" || { echo "pause-on-dictate is not running" >&2; exit 1; }
 }
 
-cmd_set() {          # edit one line of the config file, then tell the service
-    local name=${1:-} value=${2:-} new
-    [[ $# == 2 && "$name" =~ ^(ENABLED|MUTE_APPS|MUTE_MIC)$ && "$value" =~ ^[A-Za-z0-9._+,\ -]+$ ]] &&
-        [[ "$name" != ENABLED || "$value" =~ ^(yes|no)$ ]] ||
-        { echo 'usage: pod set ENABLED yes|no, or pod set MUTE_APPS|MUTE_MIC all|none|"app names"' >&2; exit 2; }
+write_setting() {    # NAME VALUE: edit one line of the config file
+    local name=$1 value=$2 new
     mkdir -p "${CONFIG%/*}"
-    [[ -e "$CONFIG" ]] || : > "$CONFIG" || exit 1
+    [[ -e "$CONFIG" ]] || : > "$CONFIG" || return 1
     # Replace the last setting of this name (the one that counts), or add it.
     new=$(awk -v name="$name" -v line="$name=\"$value\"" '
         { text[NR] = $0 }
         $0 ~ "^[[:space:]]*" name "=" { at = NR }
         END { for (i = 1; i <= NR; i++) print (i == at ? line : text[i]); if (!at) print line }
-    ' "$CONFIG") && [[ -n "$new" ]] || exit 1
-    printf '%s\n' "$new" > "$CONFIG" || exit 1      # in place: it may be a symlink
+    ' "$CONFIG") && [[ -n "$new" ]] || return 1
+    printf '%s\n' "$new" > "$CONFIG"      # in place: it may be a symlink
+}
+
+cmd_set() {          # change a setting, then tell the service
+    local name=${1:-} value=${2:-}
+    [[ $# == 2 && "$name" =~ ^(ENABLED|MUTE_APPS|MUTE_MIC|MEET_MODE)$ && "$value" =~ ^[A-Za-z0-9._+,\ -]+$ ]] &&
+        [[ "$name" != ENABLED || "$value" =~ ^(yes|no)$ ]] &&
+        [[ "$name" != MEET_MODE || "$value" =~ ^(pause|stop)$ ]] || {
+        cat >&2 <<'EOF'
+usage: pod set ENABLED yes|no
+       pod set MUTE_APPS|MUTE_MIC all|none|"app names"
+       pod set MEET_MODE pause|stop
+EOF
+        exit 2
+    }
+    write_setting "$name" "$value" || exit 1
     send_signal reload || echo "Saved. Applies when pod starts." >&2
 }
 

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "pause-on-dictate for Google Meet",
-  "version": "1.3",
+  "version": "1.4",
   "description": "Pauses or stops your music when you unmute in Google Meet.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuNdH8LZ4CBY19F12ur381g8cAtSNfRCbdLs8dPgte9M1ahU+jIVwyVfZMYY0WeuXPfIGKp3A3g31YM+YJeJY8HGxAX0QKUtnpzQyjVjwT2sEz5rItKIFbtdsCXAwSsUVpSc+zA08H0E5HXWbOnv/S/rWWigtidUy6xamjRFFWAWFIi0bvfW+fUpN716Wq+E/cFDTuDATJwrt4S/qidarP7BUc2flLpMK3nyDpDR3aUEBZmPXLWfqWspHwIaMq8qZNTi5S2rp8h+/hb56i04bQmrrbDBm94oskPyHeraHISp92AL2Da2OsBX1gJXqiBI7/SvrRfsOGMcW686/5BiCJwIDAQAB",
   "permissions": ["nativeMessaging", "storage", "scripting"],

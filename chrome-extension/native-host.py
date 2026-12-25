@@ -14,7 +14,13 @@ Connection (chrome.runtime.connectNative), first message {"type": "connect"}:
     profile). The service sends a line, "pause", "resume" or "forget", to
     every socket there; it is passed to the extension, which pauses or
     resumes the tabs playing media, and the reply "ok COUNT" says how many
-    media elements it touched.
+    media elements it touched. "mode pause|stop" sets what unmuting in Meet
+    does; "mode ask" makes the extension report its own choice.
+    Extensions that understand "mode" say {"modes": true} when connecting and
+    get a socket ending in .mode.sock, so the top-bar icon can tell.
+
+One message {"type": "mode", "mode": "pause"|"stop"}:
+    The choice made in the popup, passed to the service to save and share.
 
 The service runs this file too:
     native-host.py send CMD    send CMD to every connected browser and print
@@ -31,7 +37,7 @@ import time
 
 RUNDIR = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/pause-on-dictate-{os.getuid()}"
 BROWSERS_DIR = os.path.join(RUNDIR, "pause-on-dictate-browsers")
-COMMANDS = ("pause", "resume", "forget")
+COMMANDS = ("pause", "resume", "forget", "mode pause", "mode stop", "mode ask")
 TIMEOUT = 3  # seconds to wait for the extension to answer
 
 
@@ -81,14 +87,28 @@ def one_message(msg):
     verb = "stop" if on and msg.get("action") == "stop" else ("on" if on else "off")
     if source != "doctor":
         save_status(msg)
+    tell_service(f"{source} {verb}")
+
+
+def tell_service(line):
     try:
         # O_NONBLOCK: fail at once (ENXIO) instead of hanging if the service is down.
         fd = os.open(os.path.join(RUNDIR, "pause-on-dictate.fifo"), os.O_WRONLY | os.O_NONBLOCK)
-        os.write(fd, f"{source} {verb}\n".encode())
+        os.write(fd, f"{line}\n".encode())
         os.close(fd)
         write_message({"ok": True})
     except OSError as e:
         write_message({"ok": False, "error": f"pause-on-dictate not running ({e.strerror})"})
+
+
+def saved_mode():
+    """The service's Meet mode, or None if it has none or is not running."""
+    try:
+        with open(os.path.join(RUNDIR, "pause-on-dictate.status")) as f:
+            mode = dict(line.rstrip("\n").split("=", 1) for line in f if "=" in line).get("MEET_MODE")
+    except OSError:
+        return None
+    return mode if mode in ("pause", "stop") else None
 
 
 def ask_extension(cmd, next_id):
@@ -108,13 +128,13 @@ def ask_extension(cmd, next_id):
     return None
 
 
-def stay_connected():
+def stay_connected(modes):
     os.makedirs(BROWSERS_DIR, mode=0o700, exist_ok=True)
     # The browser starts this process, so the parent is the browser. Its PID
     # is also in the name of its media player (chromium.instancePID), which
     # lets the service leave that player to the extension.
     # One helper per browser profile, so the name also carries our own PID.
-    path = os.path.join(BROWSERS_DIR, f"{os.getppid()}-{os.getpid()}.sock")
+    path = os.path.join(BROWSERS_DIR, f"{os.getppid()}-{os.getpid()}{'.mode' if modes else ''}.sock")
     try:
         os.unlink(path)
     except FileNotFoundError:
@@ -122,7 +142,7 @@ def stay_connected():
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(path)
     server.listen(4)
-    write_message({"connected": True})
+    write_message({"connected": True, "mode": saved_mode()})
 
     sel = selectors.DefaultSelector()
     sel.register(0, selectors.EVENT_READ, "browser")
@@ -182,14 +202,18 @@ def send(cmd):
 
 def main():
     if sys.argv[1:2] == ["send"]:
-        if sys.argv[2:3] and sys.argv[2] in COMMANDS:
+        if len(sys.argv) == 3 and sys.argv[2] in COMMANDS:
             return send(sys.argv[2])
         sys.exit(f"usage: {sys.argv[0]} send {'|'.join(COMMANDS)}")
     msg = read_message()
     if msg is None:
         return
     if msg.get("type") == "connect":
-        return stay_connected()
+        return stay_connected(msg.get("modes") is True)
+    if msg.get("type") == "mode":
+        if msg.get("mode") in ("pause", "stop"):
+            return tell_service(f"set MEET_MODE {msg['mode']}")
+        return write_message({"ok": False, "error": "bad message"})
     one_message(msg)
 
 
