@@ -28,6 +28,9 @@ Commands:
   doctor                  check every part and say what to fix
   signal NAME on|off|stop pause or resume for your own reason (e.g. "call");
                           stop pauses without ever resuming
+  set NAME VALUE          change ENABLED, MUTE_APPS or MUTE_MIC right away
+  icon on|off             show or hide the top-bar icon
+  list-apps               show apps that have sound open right now
   list-mic                show apps recording from the microphone right now
   uninstall               remove pod (keeps your settings file)
   help                    show this help
@@ -37,6 +40,9 @@ EOF
 # ---------------------------------------------------------------- settings --
 # How to notice dictation: keys, hex, mic, or none (signals only).
 DETECT=keys
+
+# no = pod does nothing until you turn it on again (the icon's "On").
+ENABLED=yes
 
 # keys: shortcut that toggles dictation, and a key that cancels it.
 # e.g. ctrl+shift+x, super+f9, pause. "auto:" uses Hex's own shortcut when Hex
@@ -75,6 +81,7 @@ SHAREDIR="${SHAREDIR:-$HOME/.local/share/pause-on-dictate}"   # set by make inst
 RUNDIR="${XDG_RUNTIME_DIR:-/tmp/pause-on-dictate-$(id -u)}"
 FIFO="$RUNDIR/pause-on-dictate.fifo"
 EXT_STATUS="$RUNDIR/pause-on-dictate.extension-status"
+STATUS_FILE="$RUNDIR/pause-on-dictate.status"      # read by the top-bar icon
 MUTED_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/pause-on-dictate/muted"
 HOST_NAME="com.github.soham901.pause_on_dictate"
 EXT_ID="ciembbddflapbnfhhmelkbgdboilihkp"
@@ -159,6 +166,15 @@ mutable_apps() {     # KIND: names of apps pod would mute right now
     while IFS=$'\t' read -r id mute corked dev key bin label; do
         [[ "$mute" == no && "$corked" == no ]] && may_mute "$1" "$dev" "$bin" "$label" && printf '%s\n' "$bin"
     done < <(app_streams "$1") | sort -u
+}
+
+list_apps() {        # names that work in MUTE_APPS, for every app with sound open
+    local id mute corked dev key bin label monitors="" MUTE_APPS=all
+    while IFS=$'\t' read -r id mute corked dev key bin label; do
+        may_mute sink-input "$dev" "$bin" "$label" || continue
+        [[ "$bin" =~ \[([^][]+)\] ]] && bin=${BASH_REMATCH[1]}   # "PipeWire ALSA [app]"
+        printf '%s\n' "${bin%% *}"
+    done < <(app_streams sink-input) | grep -xE '[A-Za-z0-9._+-]+' | sort -fu
 }
 
 get_volume() {
@@ -278,21 +294,25 @@ new_stream() {       # an app opened a stream: apply or undo a remembered mute
     ((${#muted_apps[@]})) || return 0
     sleep 0.3        # let the audio server restore the remembered mute first
     if ((paused)); then mute_apps sink-input new; else unmute_apps sink-input; fi
-    if ((${reason[dictation]:-0})); then mute_apps source-output new; else unmute_apps source-output; fi
+    if dictating; then mute_apps source-output new; else unmute_apps source-output; fi
 }
 
 sync_mic() {         # other apps lose the microphone only while you dictate
-    if ((${reason[dictation]:-0})); then mute_apps source-output; else unmute_apps source-output; fi
+    if dictating; then mute_apps source-output; else unmute_apps source-output; fi
 }
 
 on_exit() {
+    rm -f "$STATUS_FILE"
     unmute_apps sink-input
     unmute_apps source-output
     [[ -n "$fading_to" ]] && set_volume "$fading_to"
 }
 
-active_reasons() {
+dictating() { [[ "$ENABLED" != no ]] && ((${reason[dictation]:-0})); }
+
+active_reasons() {   # none while pod is turned off
     local r out=()
+    [[ "$ENABLED" != no ]] || return 0
     for r in "${!reason[@]}"; do ((reason[$r])) && out+=("$r"); done
     printf '%s' "${out[*]}"
 }
@@ -360,6 +380,11 @@ set_reason() {       # NAME 0|1: update one reason, then pause or resume
     reason[$1]=$2
     echo "$1 $( (($2)) && echo on || echo off)"
     [[ "$1" == dictation ]] && sync_mic
+    apply_reasons
+}
+
+apply_reasons() {    # pause or resume to match the active reasons
+    write_status
     if [[ -n "$(active_reasons)" ]]; then
         ((paused)) || { paused=1; pause_media; }
     else
@@ -368,9 +393,48 @@ set_reason() {       # NAME 0|1: update one reason, then pause or resume
     return 0
 }
 
+write_status() {     # what the top-bar icon shows
+    local why state=ready
+    why=$(active_reasons)
+    if [[ "$ENABLED" == no ]]; then state=off; elif [[ -n "$why" ]]; then state=paused; fi
+    printf '%s\n' "state=$state" "why=$why" "ENABLED=$ENABLED" \
+        "MUTE_APPS=$MUTE_APPS" "MUTE_MIC=$MUTE_MIC" > "$STATUS_FILE.new" &&
+        mv -f "$STATUS_FILE.new" "$STATUS_FILE"
+}
+
+check_mic_setting() {
+    if [[ "$DETECT" == mic && -z "$DICTATION_MATCH" && "$MUTE_MIC" != none ]]; then
+        echo "MUTE_MIC is off: set DICTATION_MATCH so your dictation tool can be told apart"
+        MUTE_MIC=none
+    fi
+}
+
+reload_settings() {  # after `pod set`: use the new values without a restart
+    local new old_apps=$MUTE_APPS old_mic=$MUTE_MIC
+    mapfile -t new < <(
+        ENABLED=yes MUTE_APPS=all MUTE_MIC=none
+        # shellcheck source=/dev/null
+        [[ -f "$CONFIG" ]] && source "$CONFIG" >/dev/null
+        printf '%s\n' "$ENABLED" "$MUTE_APPS" "$MUTE_MIC")
+    ((${#new[@]} == 3)) || return 0
+    ENABLED=${new[0]} MUTE_APPS=${new[1]} MUTE_MIC=${new[2]}
+    check_mic_setting
+    echo "settings: ENABLED=$ENABLED MUTE_APPS=$MUTE_APPS MUTE_MIC=$MUTE_MIC"
+    # Already paused: undo mutes the new list drops, then add the ones it wants.
+    if ((paused)) && [[ "$old_apps" != "$MUTE_APPS" ]]; then
+        unmute_apps sink-input
+        [[ "$ENABLED" == no ]] || mute_apps sink-input
+    fi
+    [[ "$old_mic" == "$MUTE_MIC" ]] || unmute_apps source-output
+    sync_mic
+    apply_reasons
+}
+
 stop_for() {         # NAME: pause what's playing and never resume it
     reason[$1]=0
     echo "$1 stop"
+    write_status
+    [[ "$ENABLED" != no ]] || return 0
     [[ "$1" == dictation ]] && sync_mic
     pause_media stop
     paused_by_us=()   # forget everything paused so far, by any reason
@@ -481,10 +545,8 @@ cmd_run() {
     load_muted
     unmute_apps sink-input
     unmute_apps source-output
-    if [[ "$DETECT" == mic && -z "$DICTATION_MATCH" && "$MUTE_MIC" != none ]]; then
-        echo "MUTE_MIC is off: set DICTATION_MATCH so your dictation tool can be told apart"
-        MUTE_MIC=none
-    fi
+    check_mic_setting
+    write_status
 
     if [[ "$DETECT" == keys ]]; then
         sync_with_tool
@@ -501,6 +563,7 @@ cmd_run() {
         ((rc == 0)) || break
         case "$ev" in
             streams) new_stream ;;
+            reload) reload_settings ;;
             toggle)
                 if ((${reason[dictation]:-0})); then set_reason dictation 0; else set_reason dictation 1; fi
                 verify=1 ;;
@@ -518,6 +581,43 @@ cmd_signal() {
     [[ "${1:-}" =~ ^[a-z0-9_-]+$ && "${2:-}" =~ ^(on|off|stop)$ ]] ||
         { echo "usage: pod signal NAME on|off|stop" >&2; exit 2; }
     send_signal "$1 $2" || { echo "pause-on-dictate is not running" >&2; exit 1; }
+}
+
+cmd_set() {          # edit one line of the config file, then tell the service
+    local name=${1:-} value=${2:-} new
+    [[ $# == 2 && "$name" =~ ^(ENABLED|MUTE_APPS|MUTE_MIC)$ && "$value" =~ ^[A-Za-z0-9._+,\ -]+$ ]] &&
+        [[ "$name" != ENABLED || "$value" =~ ^(yes|no)$ ]] ||
+        { echo 'usage: pod set ENABLED yes|no, or pod set MUTE_APPS|MUTE_MIC all|none|"app names"' >&2; exit 2; }
+    mkdir -p "${CONFIG%/*}"
+    [[ -e "$CONFIG" ]] || : > "$CONFIG" || exit 1
+    # Replace the last setting of this name (the one that counts), or add it.
+    new=$(awk -v name="$name" -v line="$name=\"$value\"" '
+        { text[NR] = $0 }
+        $0 ~ "^[[:space:]]*" name "=" { at = NR }
+        END { for (i = 1; i <= NR; i++) print (i == at ? line : text[i]); if (!at) print line }
+    ' "$CONFIG") && [[ -n "$new" ]] || exit 1
+    printf '%s\n' "$new" > "$CONFIG" || exit 1      # in place: it may be a symlink
+    send_signal reload || echo "Saved. Applies when pod starts." >&2
+}
+
+cmd_icon() {
+    local unit=pause-on-dictate-icon
+    case "${1:-}" in
+        on)
+            /usr/bin/python3 -c 'import gi' 2>/dev/null ||
+                { echo "Install PyGObject first (Debian/Ubuntu: python3-gi, Fedora: python3-gobject, Arch: python-gobject)." >&2; exit 1; }
+            systemctl --user enable -q "$unit" && systemctl --user restart "$unit" || exit 1
+            echo "Icon on."
+            tray_ready || echo "Not visible? On GNOME, install the AppIndicator extension."
+            ;;
+        off) systemctl --user disable -q --now "$unit" && echo "Icon off." ;;
+        *) echo "usage: pod icon on|off" >&2; exit 2 ;;
+    esac
+}
+
+tray_ready() {       # is there a panel that shows app icons?
+    [[ "$(busctl --user get-property org.kde.StatusNotifierWatcher /StatusNotifierWatcher \
+        org.kde.StatusNotifierWatcher IsStatusNotifierHostRegistered 2>/dev/null)" == "b true" ]]
 }
 
 send_signal() {
@@ -759,8 +859,19 @@ cmd_doctor() {
     players=$(playerctl -l 2>/dev/null | paste -sd, -)
     [[ -n "$players" ]] && ok "media players found: $players" || info "no media players open right now"
 
+    [[ "$ENABLED" != no ]] || warn "pod is turned off" "pod set ENABLED yes"
     info "apps muted while paused: $MUTE_APPS (playing now: $(mutable_apps sink-input | paste -sd, - | grep . || echo none))"
     info "mic muted in other apps while dictating: $MUTE_MIC$([[ "$MUTE_MIC" != none ]] && echo " (using it now: $(mutable_apps source-output | paste -sd, - | grep . || echo none))")"
+
+    section "Top-bar icon"
+    if systemctl --user is-active -q pause-on-dictate-icon; then
+        ok "icon is running"
+        tray_ready || warn "desktop cannot show it" "on GNOME, install the AppIndicator extension"
+    elif systemctl --user is-enabled -q pause-on-dictate-icon 2>/dev/null; then
+        fail "icon is not running" "journalctl --user -u pause-on-dictate-icon -n 20"
+    else
+        info "icon is off (optional): pod icon on"
+    fi
 
     section "Browser extension"
     local host="$SHAREDIR/native-host.py" reply
@@ -843,8 +954,9 @@ EOF
 cmd_uninstall() {
     local c self=$0
     [[ "$self" == /* ]] || self=$(command -v "$self")
-    systemctl --user disable --now pause-on-dictate 2>/dev/null
-    rm -f "$HOME/.config/systemd/user/pause-on-dictate.service"
+    systemctl --user disable --now pause-on-dictate-icon pause-on-dictate 2>/dev/null
+    rm -f "$HOME/.config/systemd/user/pause-on-dictate"{,-icon}.service
+    rm -f "$HOME/.local/share/icons/hicolor/symbolic/apps/pod-"{ready,paused,off}-symbolic.svg
     systemctl --user daemon-reload
     while IFS=$'\t' read -r _ c _; do
         rm -f "$HOME/.config/$c/NativeMessagingHosts/$HOST_NAME.json"
@@ -865,6 +977,9 @@ case "${1:-run}" in
     setup)             shift; cmd_setup "$@" ;;
     doctor)            cmd_doctor ;;
     signal)            shift; cmd_signal "$@" ;;
+    set)               shift; cmd_set "$@" ;;
+    icon)              shift; cmd_icon "$@" ;;
+    list-apps)         list_apps ;;
     uninstall)         cmd_uninstall ;;
     list-mic|--list)   printf 'CORKED\tAPP NAME\tBINARY\n'; recording_streams ;;
     help|-h|--help)    usage ;;

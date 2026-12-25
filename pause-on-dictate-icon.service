@@ -1,0 +1,12 @@
+[Unit]
+Description=pod icon in the top bar
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/share/pause-on-dictate/pod-icon.py %h/.local/bin/pod
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
