@@ -9,6 +9,14 @@
 #TOGGLE_KEY="ctrl+shift+x"
 #CANCEL_KEY="esc"
 
+# Apps that cannot be paused, like Discord, are muted instead.
+# all (default, except browsers), none, or names: "discord zoom".
+#MUTE_APPS=all
+
+# Silence your mic in other apps and calls while you dictate.
+# none (default), all, or names: "discord chrome".
+#MUTE_MIC=all
+
 # Fade length in milliseconds (0 = no fade).
 #FADE_MS=400
 
